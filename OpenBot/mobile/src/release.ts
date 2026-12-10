@@ -1,0 +1,37 @@
+/**
+ * The OpenBot release this app was built from, and the header that names it on every request to OpenBot.
+ *
+ * It is the version in the repository's root package.json, which app.config.ts reads as the app is built into
+ * `extra.openbotRelease`. Expo's own app version is a store number and says nothing about which OpenBot this is.
+ */
+import Constants from "expo-constants";
+import { CLIENT_HEADER, clientToken, isVersion } from "./client-version";
+
+const built = (Constants.expoConfig?.extra as { openbotRelease?: unknown })
+  ?.openbotRelease;
+
+/** Undefined only for a build whose config was not read from this repository; such a build names no release. */
+export const RELEASE: string | undefined = isVersion(built) ? built : undefined;
+
+/**
+ * The header an app lists the newer answers it understands in, and the ones this app does: lowercase tokens
+ * separated by spaces. A server sends a newer shape of an answer only to a request that names its token, so an
+ * app never gets one it can't read (api/openapi/common.yaml). Copies of shared/client-capabilities.ts, which the
+ * phone, a package of its own, doesn't import; tests/client-capabilities.test.ts holds them to it.
+ *
+ * - `conversation-work-turn`: a conversation's work names the person's own turn the server is carrying on, so a
+ *   conversation reads as working from the moment the Bot starts on what was sent until it has answered
+ *   (app/conversation.tsx), as the web app's does.
+ */
+export const CAPABILITIES_HEADER = "OpenBot-Capabilities";
+export const CAPABILITIES: readonly string[] = ["conversation-work-turn"];
+
+/**
+ * `OpenBot-Client: mobile/<release>` and `OpenBot-Capabilities`, for every request this app sends to OpenBot.
+ */
+export function clientHeaders(): Record<string, string> {
+  return {
+    ...(RELEASE ? { [CLIENT_HEADER]: clientToken("mobile", RELEASE) } : {}),
+    [CAPABILITIES_HEADER]: CAPABILITIES.join(" "),
+  };
+}

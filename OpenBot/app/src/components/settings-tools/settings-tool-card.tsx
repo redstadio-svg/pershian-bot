@@ -1,0 +1,189 @@
+import type { CardPlace } from "@/lib/copilot/carry-on";
+import {
+  ROUTINES_TOOL_PREFIX,
+  routinesToolOf,
+  SETTINGS_TOOL_PREFIX,
+  type SettingsApprovalBody,
+  type SettingsToolCard,
+  settingsArgs,
+  settingsResult,
+  settingsToolOf,
+} from "./registry";
+import {
+  adminSettingsApprovalBodies,
+  adminSettingsToolCards,
+} from "./settings-tool-cards-admin";
+import {
+  authoringSettingsApprovalBodies,
+  authoringSettingsToolCards,
+} from "./settings-tool-cards-authoring";
+import {
+  botSettingsApprovalBodies,
+  botSettingsToolCards,
+} from "./settings-tool-cards-bots";
+import {
+  bugSettingsApprovalBodies,
+  bugSettingsToolCards,
+} from "./settings-tool-cards-bugs";
+import {
+  chiefOfStaffSettingsApprovalBodies,
+  chiefOfStaffSettingsToolCards,
+} from "./settings-tool-cards-chief-of-staff";
+import { coreSettingsToolCards } from "./settings-tool-cards-core";
+import { docsSettingsToolCards } from "./settings-tool-cards-docs";
+import {
+  githubSettingsApprovalBodies,
+  githubSettingsToolCards,
+} from "./settings-tool-cards-github";
+import {
+  governanceSettingsApprovalBodies,
+  governanceSettingsToolCards,
+} from "./settings-tool-cards-governance";
+import {
+  historySyncSettingsApprovalBodies,
+  historySyncSettingsToolCards,
+} from "./settings-tool-cards-history-sync";
+import { mineSettingsToolCards } from "./settings-tool-cards-mine";
+import { modelSettingsToolCards } from "./settings-tool-cards-model";
+import {
+  organizationSettingsApprovalBodies,
+  organizationSettingsToolCards,
+} from "./settings-tool-cards-organization";
+import {
+  personalSettingsApprovalBodies,
+  personalSettingsToolCards,
+} from "./settings-tool-cards-personal";
+import {
+  routinesApprovalBodies,
+  routinesToolCards,
+} from "./settings-tool-cards-routines";
+import {
+  skillsSettingsApprovalBodies,
+  skillsSettingsToolCards,
+} from "./settings-tool-cards-skills";
+import { usageSettingsToolCards } from "./settings-tool-cards-usage";
+
+/** Every settings card, by tool name. */
+const CARDS: Readonly<Record<string, SettingsToolCard>> = {
+  ...coreSettingsToolCards,
+  ...personalSettingsToolCards,
+  ...adminSettingsToolCards,
+  ...organizationSettingsToolCards,
+  ...modelSettingsToolCards,
+  ...skillsSettingsToolCards,
+  ...docsSettingsToolCards,
+  ...botSettingsToolCards,
+  ...governanceSettingsToolCards,
+  ...mineSettingsToolCards,
+  ...chiefOfStaffSettingsToolCards,
+  ...usageSettingsToolCards,
+  ...historySyncSettingsToolCards,
+  ...bugSettingsToolCards,
+  ...authoringSettingsToolCards,
+  ...githubSettingsToolCards,
+};
+
+/** Every tool's own approval body, by tool name. */
+const APPROVAL_BODIES: Readonly<Record<string, SettingsApprovalBody>> = {
+  ...personalSettingsApprovalBodies,
+  ...adminSettingsApprovalBodies,
+  ...organizationSettingsApprovalBodies,
+  ...skillsSettingsApprovalBodies,
+  ...botSettingsApprovalBodies,
+  ...governanceSettingsApprovalBodies,
+  ...chiefOfStaffSettingsApprovalBodies,
+  ...historySyncSettingsApprovalBodies,
+  ...bugSettingsApprovalBodies,
+  ...authoringSettingsApprovalBodies,
+  ...githubSettingsApprovalBodies,
+};
+
+/** The settings app's half of a tool's ref (`openbot-settings/<tool>`). */
+const SETTINGS_REF_PREFIX = "openbot-settings/";
+/** The Routines app's half of a tool's ref (`routines/<tool>`). */
+const ROUTINES_REF_PREFIX = "routines/";
+
+/** One of a registry's entries by its tool's name, never an inherited key. */
+function own<Value>(
+  registry: Readonly<Record<string, Value>>,
+  tool: string | null,
+): Value | null {
+  return tool && Object.hasOwn(registry, tool)
+    ? (registry[tool] ?? null)
+    : null;
+}
+
+/**
+ * Every call that draws a card here, by the name the model calls it: each settings tool's
+ * (`mcp__openbot-settings__<tool>`) and each Routines tool's (`mcp__routines__<tool>`). For the tests
+ * that hold every card to a rule, so a card added later can't skip it.
+ */
+export function cardedToolNames(): string[] {
+  return [
+    ...Object.keys(CARDS).map((tool) => `${SETTINGS_TOOL_PREFIX}${tool}`),
+    ...Object.keys(routinesToolCards).map(
+      (tool) => `${ROUTINES_TOOL_PREFIX}${tool}`,
+    ),
+  ];
+}
+
+/**
+ * The card for a call by this name, or null when it isn't a settings tool (or a Routines tool that
+ * does what a Routines screen does) with one.
+ */
+export function settingsToolCardFor(name: string): SettingsToolCard | null {
+  const settings = settingsToolOf(name);
+  if (settings) return own(CARDS, settings);
+  return own(routinesToolCards, routinesToolOf(name));
+}
+
+/**
+ * A settings tool's own approval body, by the ref an approval names it by
+ * (`openbot-settings/<tool>`, or `routines/<tool>` for a Routines tool), or null where it has none
+ * and the shared rows are drawn.
+ */
+export function settingsApprovalBodyFor(
+  toolRef: string,
+): { tool: string; Body: SettingsApprovalBody } | null {
+  const [prefix, bodies] = toolRef.startsWith(SETTINGS_REF_PREFIX)
+    ? [SETTINGS_REF_PREFIX, APPROVAL_BODIES]
+    : toolRef.startsWith(ROUTINES_REF_PREFIX)
+      ? [ROUTINES_REF_PREFIX, routinesApprovalBodies]
+      : [null, null];
+  if (!prefix || !bodies) return null;
+  const tool = toolRef.slice(prefix.length);
+  const Body = own(bodies, tool);
+  return Body ? { tool, Body } : null;
+}
+
+/**
+ * One settings call, drawn by its tool's card: what the transcript draws in place of the plain tool
+ * line, live as it streams and from history after a reload.
+ */
+export function SettingsToolCall({
+  name,
+  args,
+  result,
+  place,
+}: {
+  name: string;
+  args?: string;
+  result?: string;
+  /** Where this call sits in the conversation, for a card that may carry the task on. */
+  place?: CardPlace;
+}) {
+  const tool = settingsToolOf(name) ?? routinesToolOf(name);
+  const Card = settingsToolCardFor(name);
+  if (!tool || !Card) return null;
+  const read = settingsResult(result);
+  return (
+    <Card
+      args={settingsArgs(args)}
+      output={read.output}
+      state={read.state}
+      tool={tool}
+      {...(read.reason ? { reason: read.reason } : {})}
+      {...(place ? { place } : {})}
+    />
+  );
+}

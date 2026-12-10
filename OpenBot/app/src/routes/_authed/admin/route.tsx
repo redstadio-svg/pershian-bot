@@ -1,0 +1,31 @@
+import { createFileRoute, Outlet } from "@tanstack/react-router";
+import { AdminSidebar } from "@/components/admin/admin-sidebar";
+import { ConnectionBanner } from "@/components/layout/connection-banner";
+import { PlanBanner } from "@/components/layout/plan-banner";
+import { SidebarShell } from "@/components/layout/sidebar-shell";
+import { SidebarInset } from "@/components/ui/sidebar";
+import { BotListScopeProvider } from "@/lib/agents/list-scope";
+import { adminGate } from "@/lib/auth/admin-gate";
+
+export const Route = createFileRoute("/_authed/admin")({
+  // Admin is for an admin of the organization the person works in (lib/auth/admin-gate.ts).
+  beforeLoad: ({ context }) => adminGate(context.queryClient),
+  component: RouteComponent,
+});
+
+function RouteComponent() {
+  return (
+    // The same inset panel as the app's shell; see `_app.tsx`.
+    <SidebarShell className="h-svh overflow-hidden">
+      <AdminSidebar />
+      <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
+        <ConnectionBanner />
+        <PlanBanner />
+        {/* Admin's screens list every Bot in the organization (lib/agents/list-scope.tsx). */}
+        <BotListScopeProvider scope="organization">
+          <Outlet />
+        </BotListScopeProvider>
+      </SidebarInset>
+    </SidebarShell>
+  );
+}

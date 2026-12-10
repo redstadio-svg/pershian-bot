@@ -1,0 +1,210 @@
+import { desktopShell } from "@/lib/desktop/shell";
+
+/**
+ * Every app-wide keyboard shortcut, in one place.
+ *
+ * One place on purpose: the binding a listener matches against and the combo the settings page
+ * shows a person are the same entry, so they cannot drift apart. Adding a shortcut is adding an
+ * entry here and one `useHotkey` call where it acts; the settings list picks it up by itself.
+ *
+ * Browsers reserve their own combos. Cmd/Ctrl+N — the obvious key for "new chat" — opens a new
+ * browser window before the page ever sees the keystroke, and `preventDefault` is ignored for
+ * reserved shortcuts, so shortcuts shared with the browser cannot use them. Plain Shift+letter combos work everywhere,
+ * at the cost that they are also just how capital letters are typed — which is why `useHotkey`
+ * ignores them while focus is in anything editable.
+ */
+
+export type HotkeyCombo = {
+  /** KeyboardEvent.key, lowercase. */
+  key: string;
+  shift?: boolean;
+  /** Cmd on macOS, Ctrl elsewhere. */
+  mod?: boolean;
+  alt?: boolean;
+};
+
+export type Hotkey = {
+  id: string;
+  /** What the shortcut does, as the settings page says it. */
+  label: string;
+  description: string;
+  /** The keys. On a Mac too, unless `mac` gives a Mac its own. */
+  combo: HotkeyCombo;
+  /**
+   * A Mac's own keys, where a Mac and Windows disagree: Back is ⌘[ in Safari, Finder and Slack on a
+   * Mac, and Alt+← in Edge, Explorer and Slack on Windows.
+   */
+  mac?: HotkeyCombo;
+  /**
+   * The same thing on more keys, in OpenBot Desktop only: keys a browser keeps for itself
+   * (Ctrl+Shift+O opens Chrome's bookmarks), which Claude's and ChatGPT's desktop apps use.
+   */
+  desktopCombo?: HotkeyCombo;
+  desktopOnly?: boolean;
+};
+
+export const HOTKEYS = [
+  {
+    id: "new-chat",
+    label: "New conversation",
+    description: "Start a new conversation from anywhere in OpenBot.",
+    combo: { key: "n", shift: true },
+    desktopCombo: { key: "o", mod: true, shift: true },
+  },
+  {
+    id: "command-menu",
+    label: "Command palette",
+    description:
+      "Open a page, a Bot or a conversation by typing its name. Works while you're typing a message.",
+    combo: { key: "k", mod: true },
+  },
+  {
+    id: "settings",
+    label: "Open Settings",
+    description: "Open OpenBot’s General settings.",
+    combo: { key: ",", mod: true },
+    desktopOnly: true,
+  },
+  /*
+   * Back and Forward, in OpenBot Desktop: a browser already has them, on these same keys, and its
+   * own buttons. A mouse's back and forward buttons do the same (`AppHotkeys`).
+   */
+  {
+    id: "back",
+    label: "Go back",
+    description:
+      "Go back to the page you were on. Your mouse’s back button does it too.",
+    combo: { key: "arrowleft", alt: true },
+    mac: { key: "[", mod: true },
+    desktopOnly: true,
+  },
+  {
+    id: "forward",
+    label: "Go forward",
+    description:
+      "Go forward again after going back. Your mouse’s forward button does it too.",
+    combo: { key: "arrowright", alt: true },
+    mac: { key: "]", mod: true },
+    desktopOnly: true,
+  },
+  /* Listed here, bound by the sidebar itself (components/ui/sidebar.tsx reads its key from here). */
+  {
+    id: "toggle-sidebar",
+    label: "Show or hide the sidebar",
+    description: "Make more room for the page, then bring the sidebar back.",
+    combo: { key: "b", mod: true },
+  },
+  {
+    id: "keyboard-shortcuts",
+    label: "Keyboard shortcuts",
+    description: "Open this list from anywhere in OpenBot.",
+    combo: { key: "/", mod: true },
+  },
+] as const satisfies readonly Hotkey[];
+
+export type HotkeyId = (typeof HOTKEYS)[number]["id"];
+
+/** The id of Settings' list of these, which Keyboard shortcuts (⌘/) opens. */
+export const KEYBOARD_SHORTCUTS_SECTION = "keyboard-shortcuts";
+
+export function getHotkey(id: HotkeyId): Hotkey {
+  const hotkey = HOTKEYS.find((candidate) => candidate.id === id);
+  if (!hotkey) {
+    throw new Error(`Unknown hotkey "${id}".`);
+  }
+  return hotkey;
+}
+
+/**
+ * The keys that do it here, the one to show first: on this platform, and in OpenBot Desktop or a
+ * browser. Empty where the shortcut is not offered at all.
+ */
+export function hotkeyCombos(hotkey: Hotkey): HotkeyCombo[] {
+  const desktop = desktopShell() !== null;
+  if (hotkey.desktopOnly && !desktop) return [];
+  const main = isMac() && hotkey.mac ? hotkey.mac : hotkey.combo;
+  return desktop && hotkey.desktopCombo ? [main, hotkey.desktopCombo] : [main];
+}
+
+export function isHotkeyAvailable(hotkey: Hotkey): boolean {
+  return hotkeyCombos(hotkey).length > 0;
+}
+
+function isMac(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/.test(navigator.platform)
+  );
+}
+
+/** The key a punctuation key is named by in a combo, by its place on the keyboard (`code`). */
+const PUNCTUATION_KEYS: Record<string, string> = {
+  BracketLeft: "[",
+  BracketRight: "]",
+  Comma: ",",
+  Slash: "/",
+};
+
+/**
+ * The key a keystroke names, spelled the way a combo spells it.
+ *
+ * `key` first, because it follows the layout: on Dvorak the letter N is not where QWERTY puts it, and
+ * the key a person presses when told "N" is the one that writes an N. A layout that writes another
+ * script has no such key. Shift and the N key write "Т" on Russian and "Ν" (Greek capital nu, not a
+ * Latin N) on Greek, so a shortcut read from `key` alone never fired there. When `key` is a single
+ * character outside ASCII, the physical key in `code` is the only N there is. The same goes for the
+ * keys Back and Forward use: German writes "ü" and "+" where US writes "[" and "]", and Safari takes
+ * ⌘ and that key as Back there.
+ */
+export function keyOf(event: KeyboardEvent): string {
+  const written = event.key.toLowerCase();
+  if (written.length !== 1 || written.charCodeAt(0) < 0x80) return written;
+  const physical = /^(?:Key|Digit)([A-Z0-9])$/.exec(event.code);
+  return (
+    physical?.[1]?.toLowerCase() ?? PUNCTUATION_KEYS[event.code] ?? written
+  );
+}
+
+/**
+ * Whether this keystroke is this combo — exactly, not at-least.
+ *
+ * Every modifier is compared, including the ones the combo does not ask for: Shift+N must not
+ * fire on Cmd+Shift+N, or the combo would shadow whatever that means to the browser. `mod` is
+ * Cmd on a Mac and Ctrl elsewhere, and the one it is not still has to be up.
+ */
+export function matchesHotkey(
+  event: KeyboardEvent,
+  combo: HotkeyCombo,
+): boolean {
+  const mac = isMac();
+  const mod = mac ? event.metaKey : event.ctrlKey;
+  const otherMod = mac ? event.ctrlKey : event.metaKey;
+  return (
+    keyOf(event) === combo.key &&
+    event.shiftKey === Boolean(combo.shift) &&
+    mod === Boolean(combo.mod) &&
+    !otherMod &&
+    event.altKey === Boolean(combo.alt)
+  );
+}
+
+/**
+ * The combo as a person's keyboard writes it, one part per key: symbols on a Mac (["⇧", "N"]),
+ * names everywhere else (["Shift", "N"]). One entry per physical key so each can be drawn as
+ * its own keycap.
+ */
+export function formatHotkey(combo: HotkeyCombo): string[] {
+  const parts: string[] = [];
+  const mac = isMac();
+  if (combo.mod) parts.push(mac ? "⌘" : "Ctrl");
+  if (combo.alt) parts.push(mac ? "⌥" : "Alt");
+  if (combo.shift) parts.push(mac ? "⇧" : "Shift");
+  parts.push(ARROWS[combo.key] ?? combo.key.toUpperCase());
+  return parts;
+}
+
+/** The arrow keys as a keycap draws them. */
+const ARROWS: Record<string, string> = {
+  arrowleft: "←",
+  arrowright: "→",
+};

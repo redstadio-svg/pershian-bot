@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="gold" x1="13" y1="8" x2="51" y2="56" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F4D998"/><stop offset=".48" stop-color="#C99A46"/><stop offset="1" stop-color="#866127"/>
+    </linearGradient>
+    <linearGradient id="turquoise" x1="26" y1="20" x2="38" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#65D7C9"/><stop offset="1" stop-color="#168E89"/>
+    </linearGradient>
+  </defs>
+  <path d="M32 5.5 35.4 12l7.1-2.2-1.1 7.3 6.3 3.8-6 4.1 1.4 7.2-7.2-1.8L32 37l-3.9-6.6-7.2 1.8 1.4-7.2-6-4.1 6.3-3.8-1.1-7.3 7.1 2.2L32 5.5Z" fill="url(#gold)" stroke="#F5E6C2" stroke-opacity=".62" stroke-width="1.1"/>
+  <circle cx="32" cy="20.5" r="4.2" fill="#171713"/>
+  <path d="M30.2 24.6h3.6l1.8 16.8-3.6 5.1-3.6-5.1 1.8-16.8Z" fill="url(#turquoise)" stroke="#A8F0E7" stroke-opacity=".7" stroke-width=".8"/>
+  <path d="M27.6 30.3c-6.8 3.2-12.6 8.2-18 14.4 7.9-3.2 14.2-5.1 21-5.6M36.4 30.3c6.8 3.2 12.6 8.2 18 14.4-7.9-3.2-14.2-5.1-21-5.6" stroke="url(#gold)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3"/>
+  <path d="M13 49.2c6.1-2.5 11.2-3.7 16-3.8M51 49.2c-6.1-2.5-11.2-3.7-16-3.8M23.2 53.2c3-.9 5.9-1.3 8.8-1.3 2.9 0 5.8.4 8.8 1.3" stroke="url(#gold)" stroke-linecap="round" stroke-width="1.8"/>
+  <circle cx="32" cy="57.1" r="1.4" fill="#C99A46"/>
+</svg>

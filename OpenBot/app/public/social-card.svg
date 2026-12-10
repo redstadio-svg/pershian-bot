@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <radialGradient id="glow" cx="82%" cy="24%" r="70%"><stop stop-color="#0B716D" stop-opacity=".38"/><stop offset="1" stop-color="#0B716D" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M24 0 48 24 24 48 0 24Z" fill="none" stroke="#C99A46" stroke-opacity=".055" stroke-width="1"/></pattern>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#C99A46" stop-opacity="0"/><stop offset=".45" stop-color="#E5C57E" stop-opacity=".8"/><stop offset="1" stop-color="#2BC4B5" stop-opacity=".3"/></linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#111310"/><rect width="1200" height="630" fill="url(#glow)"/><rect width="1200" height="630" fill="url(#grid)"/>
+  <path d="M790 0 1200 410M870 0 1200 330M950 0 1200 250M1000 630 1200 430" stroke="#D4AB5E" stroke-opacity=".08"/>
+  <rect x="92" y="92" width="76" height="76" rx="23" fill="#181A16" stroke="#C99A46" stroke-opacity=".45"/>
+  <image href="/persian-bot-mark.svg" x="104" y="104" width="52" height="52"/>
+  <text x="92" y="276" fill="#F2E9D8" font-family="Arial, sans-serif" font-size="80" font-weight="700" letter-spacing="5">PERSIAN BOT</text>
+  <rect x="94" y="311" width="468" height="2" fill="url(#line)"/>
+  <text x="94" y="370" fill="#D7B96D" font-family="Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="5">THE INTELLIGENCE OF AN EMPIRE</text>
+  <text x="94" y="450" fill="#B5B5A8" font-family="Arial, sans-serif" font-size="25">A modern AI workspace shaped by Persian heritage.</text>
+  <text x="94" y="496" fill="#85897F" font-family="Arial, sans-serif" font-size="19">Bots · Agents · Tools · Conversations</text>
+  <image href="/persian-bot-mark.svg" x="815" y="180" width="260" height="260" opacity=".88"/>
+  <circle cx="945" cy="310" r="185" fill="none" stroke="#C99A46" stroke-opacity=".14"/><circle cx="945" cy="310" r="208" fill="none" stroke="#42C5B6" stroke-opacity=".09"/>
+  <text x="94" y="580" fill="#70736B" font-family="Arial, sans-serif" font-size="16" letter-spacing="3">PERSIAN BOT · OBSIDIAN / ANTIQUE GOLD / TURQUOISE</text>
+</svg>

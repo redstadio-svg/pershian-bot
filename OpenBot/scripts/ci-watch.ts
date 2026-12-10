@@ -1,0 +1,672 @@
+#!/usr/bin/env bun
+/**
+ * Keeps CI fast and honest after each run of a watched workflow (.github/workflows/ci-watch.yml).
+ *
+ * FLAKES. A job that failed and then passed on the same commit, with no change to the code, is a
+ * flaky job: re-run in the same run (Re-run failed jobs), or failed in an earlier run of the same
+ * workflow on the same commit. For each one this reads the failed job's log, names the tests that
+ * failed in it, and opens a `flaky-test` issue per test, or adds the run to the one already open
+ * (reopening it when it was closed as fixed). A flaky job whose log names no test (a runner, a
+ * mirror or a service that did not answer) gets one issue for the job, with the log's errors. The
+ * fix is the test's; nothing here retries anything.
+ *
+ * BUDGETS (scripts/ci-budget.ts). Every job of a watched workflow has a budget in
+ * .github/ci-budgets.json, well under its `timeout-minutes` (which fails the job), and every
+ * workflow has one for the whole run. After a run on main or in the merge queue, where timings are
+ * steady, each job's median over its last five such runs is held to its budget: one slow run moves
+ * that median by nothing, a job that has crept moves it over. The last runs' times live in the
+ * workflow's `CI budget record` issue, which each run adds its own to, so a run reads only its own
+ * jobs (the Actions token has 1,000 API requests an hour for the whole repository). A job or a run
+ * over budget opens a `ci-budget` issue and a warning, until it is back under, when its issue is
+ * closed. It does not fail this job: that would mark main not green, and Staging deploys only green
+ * main. Should GitHub's API fail or refuse (a rate limit), this warns and stops, green.
+ *
+ * After a run on a pull request, the jobs it started are held to the most its workflow files say a
+ * pull request can start, which a matrix known only at run time could outgrow; a branch cut before
+ * the budget had its `limits` is not counted. scripts/ci-budgets.test.ts holds every job to having
+ * a budget, and fails a pull request over the limits.
+ *
+ * Runs from forks are left alone: their logs are not ours to turn into issue titles.
+ *
+ * Env: GITHUB_REPOSITORY, GITHUB_EVENT_PATH (a workflow_run event) and GH_TOKEN (actions: read,
+ * issues: write). `--dry-run` says what it would file and files nothing. `--run <id>` reads that
+ * run instead of the event's. `--tree <dir>` reads the run's own workflow files and budgets from
+ * there, for the job count of a pull request's run.
+ */
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  type BudgetFile,
+  type Budgets,
+  budgetFor,
+  fold,
+  type Job,
+  jobKey,
+  type Ledger,
+  type Measured,
+  measureLedger,
+  overBudget,
+  pullRequestJobs,
+  type Run,
+  readBudgets,
+  readLedger,
+  started,
+  steady,
+  total,
+  WINDOW,
+  warm,
+  watchedBudgets,
+  writeLedger,
+} from "./ci-budget";
+
+export {
+  type Budgets,
+  budgetFor,
+  EXPRESSION,
+  type Job,
+  jobKey,
+  type Run,
+  wildcard,
+} from "./ci-budget";
+
+const ROOT = join(import.meta.dir, "..");
+
+/**
+ * The jobs that only add up the others (`verify`, and `tests` over the shards): they fail because a
+ * job they wait on failed, and that job is the one to name.
+ */
+const AGGREGATES = new Set([
+  "verify",
+  "tests",
+  "checks / verify",
+  "checks / tests",
+]);
+
+/**
+ * The jobs that failed in an earlier attempt of this run and passed in its latest: the same commit,
+ * the same inputs, a different result. The failed attempt's job is returned, for its log.
+ */
+export function flakyInRun(jobs: Job[], latestAttempt: number): Job[] {
+  const passed = new Set(
+    jobs
+      .filter(
+        (j) => j.run_attempt === latestAttempt && j.conclusion === "success",
+      )
+      .map((j) => j.name),
+  );
+  const flaky = new Map<string, Job>();
+  for (const job of jobs) {
+    if (
+      job.run_attempt < latestAttempt &&
+      job.conclusion === "failure" &&
+      passed.has(job.name) &&
+      !AGGREGATES.has(job.name)
+    ) {
+      flaky.set(job.name, job);
+    }
+  }
+  return [...flaky.values()];
+}
+
+/**
+ * The jobs that failed in an earlier run of this workflow on the same commit and passed in this
+ * one. `earlier` is each earlier run's jobs.
+ */
+export function flakyAcrossRuns(current: Job[], earlier: Job[][]): Job[] {
+  const passed = new Set(
+    current.filter((j) => j.conclusion === "success").map((j) => j.name),
+  );
+  const flaky = new Map<string, Job>();
+  for (const jobs of earlier) {
+    for (const job of jobs) {
+      if (
+        job.conclusion === "failure" &&
+        passed.has(job.name) &&
+        !AGGREGATES.has(job.name)
+      )
+        flaky.set(job.name, job);
+    }
+  }
+  return [...flaky.values()];
+}
+
+/** A terminal colour code, which every runner's log is full of. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+const TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z\s/;
+
+/**
+ * The tests a job's log says failed, by the runners' own words: Bun's `(fail)` lines, pytest's
+ * `FAILED` lines, Playwright's `✘` lines and cargo's `... FAILED` lines. In the order they first
+ * appear, each once.
+ */
+export function failingTests(log: string): string[] {
+  const found = new Set<string>();
+  for (const raw of log.split("\n")) {
+    const line = raw.replace(TIMESTAMP, "").replace(ANSI, "").trimEnd();
+    const bun = /^\s*\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/.exec(line);
+    const pytest = /^FAILED (\S+::\S+)/.exec(line);
+    const playwright =
+      /^\s*✘\s+\d+\s+(?:\[[\w-]+\] › )?(.+?)(?: \([\d.]+(?:ms|s|m)\))?$/.exec(
+        line,
+      );
+    const cargo = /^test (\S+) \.\.\. FAILED$/.exec(line);
+    // Named as scripts/flaky-tests.ts names a test, so both write to one issue: without the go a
+    // retry adds.
+    const name = (
+      bun?.[1] ??
+      pytest?.[1] ??
+      playwright?.[1] ??
+      cargo?.[1]
+    )?.replace(/ \((?:attempt \d+|retry #\d+)\)$/, "");
+    if (name) found.add(name.trim());
+  }
+  return [...found];
+}
+
+/** The log's own error lines, for a flaky job that names no test. */
+export function errorLines(log: string, limit = 8): string[] {
+  const lines: string[] = [];
+  for (const raw of log.split("\n")) {
+    const line = raw.replace(TIMESTAMP, "").replace(ANSI, "").trim();
+    const error =
+      /^##\[error\](.+)$/.exec(line)?.[1] ?? /^error: (.+)$/.exec(line)?.[1];
+    if (error && !error.startsWith("Process completed with exit code")) {
+      if (!lines.includes(error)) lines.push(error);
+    }
+    if (lines.length >= limit) break;
+  }
+  return lines;
+}
+
+/** Text from a log, safe in an issue: no mention pings anybody, and no backtick ends a code span. */
+export function quiet(text: string, max = 200): string {
+  return text.replaceAll("@", "@​").replaceAll("`", "'").slice(0, max);
+}
+
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * GitHub's API refused or failed a request: a rate limit, an outage. CI watch reports on CI; it is
+ * not CI, so it says so in a warning and stops, green, rather than turning red for GitHub's sake.
+ */
+export class ApiError extends Error {}
+
+function gh(args: string[], input?: string): string {
+  const result = Bun.spawnSync(["gh", "api", ...args], {
+    stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    throw new ApiError(
+      `gh api ${args.find((a) => a.startsWith("repos/")) ?? args[0]}: ${result.stderr.toString().trim()}`,
+    );
+  }
+  return result.stdout.toString();
+}
+
+const json = <T>(args: string[]): T => JSON.parse(gh(args)) as T;
+
+/**
+ * A job's log, as plain text. Fetched rather than read through `gh api`, which refuses a body with
+ * terminal escape sequences in it, and every log has them.
+ */
+async function jobLog(repository: string, jobId: number): Promise<string> {
+  const token =
+    process.env.GH_TOKEN ??
+    Bun.spawnSync(["gh", "auth", "token"]).stdout.toString().trim();
+  const response = await fetch(
+    `https://api.github.com/repos/${repository}/actions/jobs/${jobId}/logs`,
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+      },
+    },
+  );
+  if (!response.ok) {
+    throw new ApiError(`The log of job ${jobId}: HTTP ${response.status}`);
+  }
+  return response.text();
+}
+
+function jobsOf(repository: string, runId: number): Job[] {
+  const jobs: Job[] = [];
+  for (let page = 1; ; page++) {
+    const batch = json<{ jobs: Job[] }>([
+      `repos/${repository}/actions/runs/${runId}/jobs?filter=all&per_page=100&page=${page}`,
+    ]).jobs;
+    jobs.push(...batch);
+    if (batch.length < 100) return jobs;
+  }
+}
+
+export type Issue = {
+  number: number;
+  title: string;
+  state: string;
+  body?: string | null;
+};
+
+/**
+ * Of the issues with this title, the one every run writes to: the oldest. Two runs that each found
+ * none and opened one at the same moment both settle on the older, and the newer is closed.
+ */
+export function keeperOf(issues: Issue[], title: string): Issue | undefined {
+  return issues
+    .filter((issue) => issue.title === title)
+    .sort((a, b) => a.number - b.number)[0];
+}
+
+/** Every issue with this label, open or closed (or only the open ones), every page of them. */
+function labelled(
+  repository: string,
+  label: string,
+  state: "all" | "open" = "all",
+): Issue[] {
+  return json<Issue[][]>([
+    "--paginate",
+    "--slurp",
+    `repos/${repository}/issues?labels=${label}&state=${state}&per_page=100`,
+  ]).flat();
+}
+
+/** Adds the comment to an issue, reopening it when it was closed. */
+function commentOn(repository: string, issue: Issue, comment: string) {
+  if (issue.state === "closed") {
+    gh([
+      `repos/${repository}/issues/${issue.number}`,
+      "--method",
+      "PATCH",
+      "-f",
+      "state=open",
+    ]);
+  }
+  gh([
+    `repos/${repository}/issues/${issue.number}/comments`,
+    "--method",
+    "POST",
+    "-f",
+    `body=${comment}`,
+  ]);
+}
+
+function upsertIssue(
+  repository: string,
+  label: string,
+  title: string,
+  body: string,
+  comment: string,
+  dryRun: boolean,
+): string {
+  const found = keeperOf(labelled(repository, label), title);
+  if (dryRun) {
+    return found
+      ? `would comment on #${found.number} (${found.state}): ${title}`
+      : `would open: ${title}`;
+  }
+  if (!found) {
+    const created = json<Issue>([
+      `repos/${repository}/issues`,
+      "--method",
+      "POST",
+      "-f",
+      `title=${title}`,
+      "-f",
+      `body=${body}\n\n${comment}`,
+      "-f",
+      `labels[]=${label}`,
+    ]);
+    // Watched runs end close together, and each is watched by its own run of this script, so two
+    // can both find no issue and both open one. The newer closes itself into the older.
+    const keeper = keeperOf(labelled(repository, label), title);
+    if (keeper && keeper.number !== created.number) {
+      commentOn(repository, keeper, comment);
+      gh([
+        `repos/${repository}/issues/${created.number}/comments`,
+        "--method",
+        "POST",
+        "-f",
+        `body=Opened at the same moment as #${keeper.number}, which tracks this. Closed here.`,
+      ]);
+      gh([
+        `repos/${repository}/issues/${created.number}`,
+        "--method",
+        "PATCH",
+        "-f",
+        "state=closed",
+        "-f",
+        "state_reason=not_planned",
+      ]);
+      return `commented on #${keeper.number}, opened at the same moment as #${created.number}: ${title}`;
+    }
+    return `opened #${created.number}: ${title}`;
+  }
+  commentOn(repository, found, comment);
+  return `${found.state === "closed" ? "reopened" : "commented on"} #${found.number}: ${title}`;
+}
+
+const FLAKY_BODY =
+  "A test that failed and then passed on the same commit, with no change to the code. Each comment below is one time it happened, with the run and the job. Fix the cause and close this; it reopens if the test fails that way again.";
+const FLAKY_JOB_BODY =
+  "A job that failed and then passed on the same commit, with no change to the code, and whose log names no failing test: a runner, a download or a service the job waits on. Each comment below is one time it happened, with the errors from its log.";
+const BUDGET_BODY =
+  "A CI job, or a whole run, is over its budget in .github/ci-budgets.json: its median over its last runs on main and in the merge queue, where timings are steady, is longer than the budget. One slow run does not do that; a job that has grown slower does. CI watch warns on every such run until it is back under, and then closes this. Make it fast again, or raise the budget in a pull request that says why.";
+const COUNT_BODY =
+  "A push to a pull request started more jobs than its workflow files allow (.github/ci-budgets.json, `pull request jobs` and `matrix legs`): a matrix known only once the run starts gave it more legs than its cap. Each comment below is one run that did. Start fewer, or raise the cap in a pull request that says why.";
+
+/** A measured job's median and the runs it was taken over, newest first. */
+export function measuredText(m: Measured, repository: string): string {
+  const rows = m.samples.map(
+    (s) =>
+      `- [run ${s.run}](https://github.com/${repository}/actions/runs/${s.run}), ${s.where}, ${s.at.slice(0, 16).replace("T", " ")}: ${s.minutes.toFixed(1)} minutes`,
+  );
+  return `Median **${m.median.toFixed(1)} minutes** over its last ${m.samples.length} runs, against a budget of ${m.budget}:\n\n${rows.join("\n")}`;
+}
+
+const RECORD_BODY =
+  "Every job's recent times on main and in the merge queue, kept by CI watch (scripts/ci-watch.ts) after each run there, newest first: the median of each job's last runs is what .github/ci-budgets.json holds it to. A job over its budget has an issue of its own. Leave this open: CI watch reads its times from here rather than reading every run again.";
+
+/** The record issue's body: a table a person reads, and the ledger CI watch reads back. */
+export function recordBody(
+  ledger: Ledger,
+  measured: Measured[],
+  budgets: Budgets[string] | undefined,
+): string {
+  const medians = new Map(measured.map((m) => [m.job, m]));
+  const rows = Object.entries(ledger.jobs)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([job, list]) => {
+      const m = medians.get(job);
+      const budget = job.startsWith("(whole run")
+        ? budgets?.run
+        : budgetFor(budgets?.jobs ?? {}, job);
+      return `| ${quiet(job, 120)} | ${m ? m.median.toFixed(1) : "–"} | ${budget ?? "–"} | ${list.map((s) => s.minutes.toFixed(1)).join(", ")} |`;
+    });
+  return `${RECORD_BODY}\n\n| Job | Median | Budget | Last runs, newest first |\n|---|---|---|---|\n${rows.join("\n")}\n\n${writeLedger(ledger)}`;
+}
+
+/**
+ * A run's own budget file, when it has the repository's `limits`: a branch cut before they existed
+ * (or with no budget file at all) has none, and its job count cannot be checked against them.
+ */
+export function budgetsWithLimits(root: string): BudgetFile | undefined {
+  if (!existsSync(join(root, ".github/ci-budgets.json"))) return undefined;
+  const file = readBudgets(root);
+  return file.limits && typeof file.limits === "object" ? file : undefined;
+}
+
+/** At most this many stale issues closed in one run, two requests each. */
+const CLOSES_PER_RUN = 5;
+
+function closeIssue(
+  repository: string,
+  issue: Issue,
+  comment: string,
+  dryRun: boolean,
+): string {
+  if (dryRun) return `would close #${issue.number}: ${issue.title}`;
+  gh([
+    `repos/${repository}/issues/${issue.number}/comments`,
+    "--method",
+    "POST",
+    "-f",
+    `body=${comment}`,
+  ]);
+  gh([
+    `repos/${repository}/issues/${issue.number}`,
+    "--method",
+    "PATCH",
+    "-f",
+    "state=closed",
+    "-f",
+    "state_reason=completed",
+  ]);
+  return `closed #${issue.number}: ${issue.title}`;
+}
+
+async function main() {
+  const dryRun = process.argv.includes("--dry-run");
+  const repository = process.env.GITHUB_REPOSITORY ?? "";
+  if (!repository) {
+    console.error("GITHUB_REPOSITORY is not set.");
+    process.exit(2);
+  }
+  const runArgument = process.argv.indexOf("--run");
+  const run: Run =
+    runArgument > 0
+      ? json<Run>([
+          `repos/${repository}/actions/runs/${process.argv[runArgument + 1]}`,
+        ])
+      : (
+          JSON.parse(
+            readFileSync(process.env.GITHUB_EVENT_PATH ?? "", "utf8"),
+          ) as { workflow_run: Run }
+        ).workflow_run;
+  const summary: string[] = [
+    `### ${run.name} run ${run.id}, attempt ${run.run_attempt}`,
+  ];
+  const say = (line: string) => {
+    console.log(line);
+    summary.push(`- ${line}`);
+  };
+  let failed = false;
+
+  if (run.head_repository && run.head_repository.full_name !== repository) {
+    say("A run from a fork: left alone.");
+  } else {
+    const jobs = jobsOf(repository, run.id);
+    const latest = run.run_attempt;
+    const where = `[run ${run.id}, attempt ${latest}](${run.html_url}/attempts/${latest}) on ${run.event === "pull_request" ? "a pull request" : run.head_branch}, commit ${run.head_sha.slice(0, 10)}`;
+
+    // Flakes count only on a run that ended green: the commit passes, so what failed before was
+    // not the code.
+    if (run.conclusion === "success") {
+      const flaky = flakyInRun(jobs, latest);
+      const earlierRuns = json<{ workflow_runs: Run[] }>([
+        `repos/${repository}/actions/workflows/${run.workflow_id}/runs?head_sha=${run.head_sha}&status=failure&per_page=20`,
+      ]).workflow_runs.filter(
+        (r) => r.id !== run.id && r.created_at < run.created_at,
+      );
+      const current = jobs.filter((j) => j.run_attempt === latest);
+      flaky.push(
+        ...flakyAcrossRuns(
+          current,
+          earlierRuns.map((r) => jobsOf(repository, r.id)),
+        ).filter((j) => !flaky.some((f) => f.name === j.name)),
+      );
+      for (const job of flaky) {
+        const log = await jobLog(repository, job.id);
+        const tests = failingTests(log);
+        const failedAt = `https://github.com/${repository}/actions/runs/${run.id}/job/${job.id}`;
+        if (tests.length) {
+          for (const test of tests) {
+            say(
+              upsertIssue(
+                repository,
+                "flaky-test",
+                `Flaky test: ${quiet(test, 180)}`,
+                FLAKY_BODY,
+                `Failed in [${quiet(job.name)}](${failedAt}), then passed: ${where}.`,
+                dryRun,
+              ),
+            );
+          }
+        } else {
+          const errors = errorLines(log).map((e) => `    ${quiet(e, 300)}`);
+          say(
+            upsertIssue(
+              repository,
+              "flaky-test",
+              `Flaky job: ${run.name} / ${quiet(jobKey(job.name), 150)}`,
+              FLAKY_JOB_BODY,
+              `[Failed](${failedAt}), then passed: ${where}.\n\n${errors.join("\n") || "    (no error lines in the log)"}`,
+              dryRun,
+            ),
+          );
+        }
+      }
+      if (!flaky.length) say("No job failed and then passed on this commit.");
+    }
+
+    const file = readBudgets(ROOT);
+    const budgets = watchedBudgets(file);
+
+    // Times, on a run whose times are steady: each job's median over its recent steady runs, from
+    // the workflow's record issue with this run added. Requests: the open ci-budget issues, the
+    // record's update, and only when something changes, an issue opened or a few closed.
+    if (steady(run) && budgets[run.name]) {
+      const open = labelled(repository, "ci-budget", "open");
+      const recordTitle = `CI budget record: ${run.name}`;
+      const record = keeperOf(open, recordTitle);
+      const ledger: Ledger = fold(readLedger(record?.body), run, jobs);
+      const measured = measureLedger(run.name, ledger, budgets);
+      const body = recordBody(ledger, measured, budgets[run.name]);
+      if (dryRun) say(`would update the record: ${recordTitle}`);
+      else if (record)
+        gh([
+          `repos/${repository}/issues/${record.number}`,
+          "--method",
+          "PATCH",
+          "-f",
+          `body=${body}`,
+        ]);
+      else
+        gh([
+          `repos/${repository}/issues`,
+          "--method",
+          "POST",
+          "-f",
+          `title=${recordTitle}`,
+          "-f",
+          `body=${body}`,
+          "-f",
+          "labels[]=ci-budget",
+        ]);
+      const recordLink = record
+        ? ` Every job's recent times: #${record.number}.`
+        : "";
+
+      const over = overBudget(measured);
+      const prefix = `CI over budget: ${run.name} / `;
+      for (const m of over) {
+        const title = `${prefix}${m.job}`;
+        // Over and already open: nothing to say on every run; the record keeps its times current.
+        const already = keeperOf(open, title);
+        const filed = already
+          ? `still over, #${already.number}: ${title}`
+          : upsertIssue(
+              repository,
+              "ci-budget",
+              title,
+              `${BUDGET_BODY}${recordLink}\n\n${measuredText(m, repository)}`,
+              `Over budget: median ${m.median.toFixed(1)} minutes over its last ${m.samples.length} runs, against ${m.budget}. Latest: ${where}.`,
+              dryRun,
+            );
+        say(
+          `${filed} (median ${m.median.toFixed(1)} minutes over ${m.samples.length} runs, budget ${m.budget})`,
+        );
+        // Reported, not failed: a red CI watch on main marks main not green, and Staging (and any
+        // other pick of green main) would skip every commit until the job is fast again, though
+        // every real check passed. The issue tracks it; a pull request's own budget check fails.
+        console.log(
+          `::warning title=CI over budget::${quiet(`${run.name} / ${m.job}: median ${m.median.toFixed(1)} minutes, budget ${m.budget}`, 300)}`,
+        );
+      }
+      // Every other open issue of this workflow's: its job is back under budget, or, once the
+      // record has seen enough runs, never runs where times are held (a pull request's own job).
+      const overTitles = new Set(over.map((m) => `${prefix}${m.job}`));
+      const measuredUnder = new Map(
+        measured
+          .filter((m) => !overTitles.has(`${prefix}${m.job}`))
+          .map((m) => [`${prefix}${m.job}`, m]),
+      );
+      const stale = open.filter((issue) => {
+        if (!issue.title.startsWith(prefix) || overTitles.has(issue.title))
+          return false;
+        if (measuredUnder.has(issue.title)) return true;
+        return (
+          warm(ledger) && !(issue.title.slice(prefix.length) in ledger.jobs)
+        );
+      });
+      for (const issue of stale.slice(0, CLOSES_PER_RUN)) {
+        const under = measuredUnder.get(issue.title);
+        say(
+          closeIssue(
+            repository,
+            issue,
+            under
+              ? `Back under budget: median ${under.median.toFixed(1)} minutes over its last ${under.samples.length} runs, against ${under.budget}. Latest: ${where}.`
+              : `Not over budget on main or in the merge queue: this job does not run there, and budgets are held to the median of a job's last ${WINDOW} runs there, not to one run. Latest: ${where}.`,
+            dryRun,
+          ),
+        );
+      }
+      if (!over.length)
+        say(
+          `Every job and the whole run within budget, over their last ${WINDOW} runs on main and in the merge queue.`,
+        );
+    }
+
+    // The job count, on a pull request's run: no more than its workflow files allow a push.
+    if (run.event === "pull_request") {
+      const treeArgument = process.argv.indexOf("--tree");
+      const tree =
+        treeArgument > 0 && existsSync(process.argv[treeArgument + 1] ?? "")
+          ? (process.argv[treeArgument + 1] as string)
+          : ROOT;
+      const treeBudgets = budgetsWithLimits(tree);
+      const count = treeBudgets
+        ? pullRequestJobs(
+            join(tree, ".github/workflows"),
+            repository,
+            treeBudgets,
+          )
+        : undefined;
+      const most = count ? total(count, run.name) : 0;
+      const ran = started(jobs);
+      if (!count) {
+        say(
+          "This pull request's branch has no budget limits in its .github/ci-budgets.json (it predates them), so its job count is not checked.",
+        );
+      } else if (most > 0 && ran > most) {
+        say(
+          upsertIssue(
+            repository,
+            "ci-budget",
+            `CI job count over budget: ${run.name}`,
+            COUNT_BODY,
+            `${ran} jobs started, against the ${most} its workflow files allow one push to a pull request: ${where}.`,
+            dryRun,
+          ),
+        );
+        failed = true;
+      } else {
+        say(
+          `${ran} jobs started, within the ${most} a push to a pull request may start.`,
+        );
+      }
+    }
+  }
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary.join("\n")}\n`);
+  }
+  if (failed) {
+    console.error(
+      "Over budget: see the ci-budget issues above, and .github/ci-budgets.json.",
+    );
+    process.exit(1);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error;
+    console.log(
+      `::warning title=CI watch stopped::GitHub's API did not answer, so this run checked nothing more: ${quiet(error.message, 300)}`,
+    );
+    process.exit(0);
+  }
+}
